@@ -16,6 +16,32 @@ uniaxial tension):
 
 Both **quadrilateral (Q1)** and **triangle (P1)** elements are supported.
 
+## 项目结构（自包含纯 CUDA，不依赖 mfem）
+
+```
+src/pamf.cu  — PAMF 实时张量积 matvec 核（项目核心，-maxrregcount=64）
+src/famf.cu  — FAMF 预存稠密 A_ele + GEMV
+src/tfa.cu   — TFA 主机组装 CSR + 自定义 SpMV（正确性参照）
+src/pairs.cu — 单元对列表、联络位图、SoA 设备缓冲
+src/mesh.cu、src/fe.h、src/bc.cu、src/cg.cu、src/rhs.cu、src/main.cu
+```
+
+| 文件 | 职责 |
+|------|------|
+| `src/main.cu` | 驱动：参数解析、流水线、误差/计时报告 |
+| `src/mesh.{h,cu}` | 结构化 quad/tri 网格生成、SoA、边界层标记 |
+| `src/fe.h` | 形函数/求积（Q1 2×2 高斯 / P1 1 点，编译期常量） |
+| `src/pairs.{h,cu}` | 单元对列表、联络位图 M、积分点、SoA 设备缓冲 |
+| `src/model.h` | ModelParams（按值传核，等价常量内存广播） |
+| `src/operator.h` | 统一 RawOperator 接口 {MultFull} |
+| `src/bc.{h,cu}` | Dirichlet 消去包装器（线性算子 + 分离 RHS） |
+| `src/tfa.{h,cu}` | TFA：主机组装 CSR + 自定义 SpMV 核 |
+| `src/famf.{h,cu}` | FAMF：build 核预存 A_ele + GEMV matvec 核 |
+| `src/pamf.{h,cu}` | PAMF：实时张量积 matvec 核（-maxrregcount=64） |
+| `src/cg.{h,cu}` | CG 求解：cuBLAS Sdot/Sscal/Saxpy |
+| `src/rhs.{h,cu}` | 自由 DOF 索引 + 边界值 g |
+| `src/timer.h` / `src/error.h` | cudaEvent 计时 / CUDA·cuBLAS 检查宏 |
+
 ## Build
 
 Requires CUDA Toolkit (nvcc 12+) and a C++17 host compiler (MSVC on Windows).
@@ -75,6 +101,15 @@ Benchmark: 2D isotropic square plate, uniaxial strain ε=0.02, BPD, δ=0.1, ν=1
 (BPD constraint). Dirichlet displacement BC on the boundary layer Ω_γ⁺.
 Analytical field `u_x = ε·x`, `u_y = -ν·ε·y` (a BPD homogeneous solution).
 
+验证结果（RTX 3090，单精度，2D 方板单轴拉伸基准 ε=0.02, δ=0.1, ν=1/3）：
+
+- ✅ **一致性**：`‖A·常量‖≈2e-7`（刚体平移严格复现）
+- ✅ **O(h²) 收敛**：PAMF 四边形 N=20/40/80/160 的 L2 误差 4.8e-4→5.3e-6，每次细化比≈4
+- ✅ **三策略一致**：N=40 时 TFA/FAMF/PAMF 的 L2 误差一致到第6位有效数字
+- ✅ **内存**：PAMF 在 N=200（4600万单元对）用 4.6GB，可运行；FAMF 需 47GB → OOM（匹配论文 FAMF 在 200×200 超显存的结论）
+- ✅ **求解性能**：PAMF 求解快于 FAMF（84ms vs 3995ms @N=100，计算密集 vs 内存密集，符合论文 NCU roofline 分析）
+- ✅ **三角形单元**：P1 三角形（1 点高斯）同样支持并收敛
+
 Achieved results (RTX 3090, single precision):
 
 - **Consistency:** `‖A·const‖ ≈ 2e-7` (rigid translation reproduced — operator is
@@ -94,4 +129,25 @@ Achieved results (RTX 3090, single precision):
 
 `--debug` prints the consistency probes; `--bc-thesis` switches to the thesis'
 literal BC formula.
+
+## 调试中修复的三个关键 Bug
+
+三个 Bug 均导致 CG 不收敛或解完全错误，逐一定位修复：
+
+1. **CG 必须用线性算子（RHS 分离）而非仿射**
+   BC 包装器每次 `Mult` 注入 `g` 会得到仿射 `B(x)=A_ff·x + A_fe·g`，但 CG
+   要求线性算子 `A_ff·x`，常数项 `A_fe·g` 必须移到 RHS。修复：`Mult` 注入 0
+   （线性 `A_ff`），RHS 单独由 `computeRhs()` 计算为 `-A_fe·g`。
+
+2. **恢复阶段 `set_ess` 不能清零**
+   `launch_gather_ess` 内部先清零 xfull，会把刚写入的自由 DOF 值清掉，导致
+   内部解全为 0。修复：拆分为 `launch_set_free`/`launch_set_ess`（只设置不清零），
+   由调用方统一清零一次。
+
+3. **联络矩阵 M 的 L/R 公式在重复散射下破坏常量一致性**
+   参考 mfem 代码用 `rowvdofs=-1` 跳过共享 test DOF 的散射（去重/并集布局）；
+   我的 atomicAdd 全散射导致共享顶点重复计数（对角块 4× 误差），`‖A·常量‖=23.26`。
+   修复：改用差分算子 `d=[S_i; -S_j]`（抛弃 M/L/R）配合全重复散射——代数等价
+   且常量一致（`Σd = ΣS_i - ΣS_j = 1-1 = 0` ⇒ `‖A·常量‖` 降至 2.3e-7）。
+
 
