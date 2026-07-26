@@ -1,0 +1,26 @@
+# Build artifacts
+build/
+build2/
+build_direct/
+*.obj
+*.o
+*.exe
+*.pdb
+*.ilk
+
+# CUDA intermediate
+*.cudafe1.cpp
+*.fatbin
+*.i
+*.ii
+
+# Results / logs
+results/
+*.csv
+*.log
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
